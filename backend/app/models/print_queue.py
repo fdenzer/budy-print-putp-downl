@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, false, func
@@ -21,6 +22,10 @@ class PrintQueueItem(Base):
     # Target location filter for model-based assignment (only used with target_model)
     # When set, only printers in this location are considered
     target_location: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # More models the job may run on besides target_model (#2590): a JSON list of
+    # models from the same G-code family, e.g. '["P1S", "P1P"]' next to X1C.
+    # Picked per job; validated by the queue routes and again at dispatch.
+    extra_target_models: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Required filament types for model-based assignment (JSON array, e.g., '["PLA", "PETG"]')
     # Used by scheduler to validate printer has compatible filaments loaded
     required_filament_types: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -56,6 +61,14 @@ class PrintQueueItem(Base):
     # AMS mapping: JSON array of global tray IDs for each filament slot
     # Format: "[5, -1, 2, -1]" where position = slot_id-1, value = global tray ID (-1 = unused)
     ams_mapping: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # The slicer's own AMS pick for a virtual-printer upload with "Save AMS
+    # mapping" on (#2700), same format as ams_mapping. Not used for this
+    # print (ams_mapping is): it goes onto the archive the dispatch creates
+    # (extra_data.slicer_ams_mapping, for printer_id), so a reprint of that
+    # archive can reuse it. Kept apart because "Force color match" leaves
+    # ams_mapping empty and still wants the pick saved.
+    slicer_ams_mapping: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Filament overrides for model-based assignment: JSON array of override objects
     # Format: '[{"slot_id": 1, "type": "PLA", "color": "#FFFFFF"}]'
@@ -109,8 +122,9 @@ class PrintQueueItem(Base):
     # slot got its colour or nothing could be compared.
     color_substitutions: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    # Printer-card direct uploads create transient library rows. When this is
-    # true, the scheduler deletes the source row/files after archiving a copy.
+    # Printer-card direct uploads create transient library rows, and a queue
+    # virtual printer can ask for its uploads to go once they print. When this
+    # is true, the scheduler deletes the source row/files after archiving a copy.
     cleanup_library_after_dispatch: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     # Print options. bed_levelling / flow_cali / nozzle_offset_cali are tri-state
@@ -127,6 +141,10 @@ class PrintQueueItem(Base):
     # Ask for a post-print outcome verdict when this job completes (#1898).
     # Copied onto the archive as confirm_requested at dispatch, like plate_id.
     confirm_outcome: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # The job clears its own plate (#3576), e.g. plate change or push-off at the end:
+    # after a successful print the queue needs no plate confirmation. Copied onto
+    # the archive at dispatch, like confirm_outcome.
+    clears_plate: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     # Preheat / heat-soak override (#1468). 'inherit' uses the global
     # preheat_enabled setting; 'on' / 'off' force the per-item decision. The
@@ -136,6 +154,13 @@ class PrintQueueItem(Base):
     # exactly as before the migration.
     preheat_override: Mapped[str] = mapped_column(String(10), default="inherit", server_default="inherit")
     preheat_chamber_target_override: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Set when the preheat's max wait ran out before the targets were reached
+    # and the job was sent anyway (#3839): JSON with the reached and target
+    # temperatures. Kept for the job's history; None otherwise.
+    preheat_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The user's own label, such as an order number (#3847). Copied onto the
+    # run's note when the job prints, so History finds it too.
+    label: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     # Status: pending, printing, completed, failed, skipped, cancelled
     status: Mapped[str] = mapped_column(String(20), default="pending")
@@ -184,6 +209,17 @@ class PrintQueueItem(Base):
 
     # User tracking (who added this to the queue)
     created_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    @property
+    def extra_models(self) -> list[str]:
+        """``extra_target_models`` as a list; empty when unset or unreadable (#2590)."""
+        if not self.extra_target_models:
+            return []
+        try:
+            value = json.loads(self.extra_target_models)
+        except (TypeError, ValueError):
+            return []
+        return [m for m in value if isinstance(m, str) and m] if isinstance(value, list) else []
 
     # Relationships
     printer: Mapped["Printer"] = relationship()
@@ -257,6 +293,9 @@ class PrintQueueVariant(Base):
     filament_overrides: Mapped[str | None] = mapped_column(Text, nullable=True)
     required_filament_types: Mapped[str | None] = mapped_column(Text, nullable=True)
     print_time_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # This printer's slice clears its own plate (#3576); copied onto the item
+    # when this candidate wins, so each alternative decides on its own.
+    clears_plate: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     # How many times this candidate has been dispatched and bounced back to
     # pending by the start-watchdog. The resolver tries least-attempted first, so

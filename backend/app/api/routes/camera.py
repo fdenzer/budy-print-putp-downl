@@ -23,8 +23,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core import database
 from backend.app.core.auth import (
+    RequireAnyPermissionIfAuthEnabled,
     RequireCameraStreamTokenIfAuthEnabled,
-    RequirePermissionIfAuthEnabled,
+    RequireCameraStreamTokenOrOwnPrintIfAuthEnabled,
+    RequireCameraViewAccessIfAuthEnabled,
+    RequireCameraViewOrOwnPrintIfAuthEnabled,
     RequirePrinterPermissionIfAuthEnabled,
     StreamOpener,
     create_camera_stream_token,
@@ -58,6 +61,7 @@ from backend.app.services.camera_fanout import (
     shutdown_broadcaster,
 )
 from backend.app.services.camera_light import camera_light
+from backend.app.services.camera_own_view import print_changes
 from backend.app.services.camera_profiles import get_camera_profile
 from backend.app.utils.ffmpeg_output import (
     FFMPEG_RTSP_LOGLEVEL,
@@ -147,9 +151,44 @@ _stream_last_frame_times: dict[str, float] = {}
 
 # A viewer id (a random id per viewer mount, sent with its stream and its
 # /camera/stop): what the frontend generates, and nothing that could forge a log
-# line. Every camera fans out now, so the subscriber guard of the stop route
-# decides; the id is accepted for the frontends that send it.
+# line. A stop with it ends that viewer's own streams (#4002); other viewers of
+# the shared upstream keep theirs.
 ViewerId = Annotated[str | None, Query(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+
+# The stop events of the streams each viewer has open, by printer and viewer id
+# (#4002). A viewer's /camera/stop ends its own streams from the server side:
+# Safari keeps an MJPEG <img> connection open after the viewer is gone, whatever
+# the frontend does to the element, and that connection kept the camera (and
+# its ffmpeg) running as a subscriber until the tab closed.
+_viewer_stops: dict[tuple[int, str], set[asyncio.Event]] = {}
+
+
+@contextlib.contextmanager
+def _viewer_stream(printer_id: int, viewer: str | None):
+    """A stop event for one stream of a viewer, registered while the stream runs."""
+    if not viewer:
+        yield None
+        return
+    key = (printer_id, viewer)
+    event = asyncio.Event()
+    _viewer_stops.setdefault(key, set()).add(event)
+    try:
+        yield event
+    finally:
+        events = _viewer_stops.get(key)
+        if events is not None:
+            events.discard(event)
+            if not events:
+                _viewer_stops.pop(key, None)
+
+
+def _stop_viewer_streams(printer_id: int, viewer: str) -> int:
+    """End the streams a viewer has open on a printer; how many there were."""
+    events = _viewer_stops.pop((printer_id, viewer), set())
+    for event in events:
+        event.set()
+    return len(events)
+
 
 # How much of a streaming ffmpeg's stderr to retain: enough for the input
 # analysis plus a burst of errors, capped so a long-running stream can't grow it.
@@ -1044,7 +1083,10 @@ async def generate_rtsp_mjpeg_stream(
 
 @router.post("/camera/stream-token")
 async def create_stream_token(
-    user: User | None = RequirePermissionIfAuthEnabled(Permission.CAMERA_VIEW),
+    # camera:view_own too (#3854): the stream and snapshot then check the print.
+    # It goes first: with any-of, a key short of a scope is told which one by
+    # the last permission tried, and camera:view's names can_read_status.
+    user: User | None = RequireAnyPermissionIfAuthEnabled(Permission.CAMERA_VIEW_OWN, Permission.CAMERA_VIEW),
     api_key: APIKey | None = Depends(current_api_key_if_present),
 ):
     """Create a reusable token for camera stream/snapshot access.
@@ -1087,6 +1129,11 @@ async def _while_allowed(frames, opener: StreamOpener, printer_id: int):
     failed = False
     async with contextlib.aclosing(frames) as chunks:
         async for chunk in chunks:
+            # Opened on camera:view_own for one print (#3854): it ends as soon
+            # as a print starts or ends on the printer, not at the re-check.
+            if opener.own_run_id is not None and print_changes(printer_id) != opener.own_print_changes:
+                logger.info("Camera stream for printer %s ended: the print it was opened for is over", printer_id)
+                return
             if time.monotonic() >= next_check:
                 started = time.monotonic()
                 allowed = await _opener_allowed(opener, printer_id)
@@ -1222,7 +1269,7 @@ async def camera_stream(
     printer_id: int,
     request: Request,
     fps: int = 10,
-    opener: StreamOpener = RequireCameraStreamTokenIfAuthEnabled,
+    opener: StreamOpener = RequireCameraStreamTokenOrOwnPrintIfAuthEnabled,
     viewer: ViewerId = None,
 ):
     """Stream live video from printer camera as MJPEG.
@@ -1326,16 +1373,18 @@ async def camera_stream(
                 try:
                     # aclosing, so a closed response unsubscribes at once, not
                     # when the generator is collected.
-                    async with contextlib.aclosing(
-                        iter_subscriber(
-                            broadcaster,
-                            queue,
-                            is_disconnected=_is_client_gone,
-                            on_unsubscribe=_log_external_detach,
-                        )
-                    ) as chunks:
-                        async for chunk in chunks:
-                            yield chunk
+                    with _viewer_stream(printer_id, viewer) as stop_event:
+                        async with contextlib.aclosing(
+                            iter_subscriber(
+                                broadcaster,
+                                queue,
+                                is_disconnected=_is_client_gone,
+                                on_unsubscribe=_log_external_detach,
+                                stop_event=stop_event,
+                            )
+                        ) as chunks:
+                            async for chunk in chunks:
+                                yield chunk
                 finally:
                     remaining = _active_external_streams.get(printer_id, 0) - 1
                     if remaining > 0:
@@ -1439,13 +1488,15 @@ async def camera_stream(
         # Chamber light while this viewer watches (#1655). Held per viewer, so
         # it goes off once the last one leaves.
         async with camera_light(printer, wait=False):
-            async for chunk in iter_subscriber(
-                broadcaster,
-                queue,
-                is_disconnected=_is_disconnected,
-                on_unsubscribe=_log_detach,
-            ):
-                yield chunk
+            with _viewer_stream(printer_id, viewer) as stop_event:
+                async for chunk in iter_subscriber(
+                    broadcaster,
+                    queue,
+                    is_disconnected=_is_disconnected,
+                    on_unsubscribe=_log_detach,
+                    stop_event=stop_event,
+                ):
+                    yield chunk
 
     return StreamingResponse(
         _while_allowed(_generate(), opener, printer_id),
@@ -1462,7 +1513,7 @@ async def camera_stream(
 @router.post("/{printer_id}/camera/stop")
 async def stop_camera_stream(
     printer_id: int,
-    _: User | None = RequirePrinterPermissionIfAuthEnabled(Permission.CAMERA_VIEW),
+    _: None = RequireCameraViewOrOwnPrintIfAuthEnabled,
     viewer: ViewerId = None,
 ):
     """Stop active camera streams for a printer.
@@ -1481,6 +1532,13 @@ async def stop_camera_stream(
     External cameras fan out too (RC-C6), under their own broadcaster key, so
     their viewers count the same way.
     """
+    if viewer:
+        ended = _stop_viewer_streams(printer_id, viewer)
+        if ended:
+            # Each leaves the broadcaster at its next frame or disconnect poll;
+            # the grace teardown stops the upstream if nobody else watches.
+            logger.info("Ending %d camera stream(s) of a closed viewer on printer %s", ended, printer_id)
+            return {"stopped": 0, "viewer_streams": ended}
     remaining_subscribers = sum(get_subscriber_count(key) for key in _printer_broadcaster_keys(printer_id))
     if remaining_subscribers >= 1:
         logger.info(
@@ -1579,7 +1637,7 @@ async def _stop_printer_streams(printer_id: int) -> int:
 @router.get("/{printer_id}/camera/snapshot")
 async def camera_snapshot(
     printer_id: int,
-    _: None = RequireCameraStreamTokenIfAuthEnabled,
+    _: None = RequireCameraStreamTokenOrOwnPrintIfAuthEnabled,
 ):
     """Capture a single frame from the printer camera.
 
@@ -1754,10 +1812,24 @@ async def diagnose_camera_route(
     return result.to_dict()
 
 
+@router.get("/{printer_id}/camera/access")
+async def camera_access(
+    printer_id: int,
+    allowed: bool = RequireCameraViewAccessIfAuthEnabled,
+):
+    """Whether the caller may open this printer's camera now (#3854).
+
+    Always with camera:view. With camera:view_own only while the print open on
+    the printer came from a queue job of theirs; the printer card asks this to
+    enable its camera button.
+    """
+    return {"allowed": allowed}
+
+
 @router.get("/{printer_id}/camera/status")
 async def camera_status(
     printer_id: int,
-    _: User | None = RequirePrinterPermissionIfAuthEnabled(Permission.CAMERA_VIEW),
+    _: None = RequireCameraViewOrOwnPrintIfAuthEnabled,
 ):
     """Get the status of an active camera stream.
 
@@ -2407,8 +2479,8 @@ async def cleanup_orphaned_streams():
                 # that recovers stalled streams, so it can least afford to
                 # block. The /proc scan above retries the kill next pass.
                 await asyncio.wait_for(proc.wait(), timeout=_FFMPEG_KILL_TIMEOUT)
-            except (ProcessLookupError, OSError):
-                pass
+            # TimeoutError first: it is a subclass of OSError, so after the
+            # OSError handler it would never be reached.
             except TimeoutError:
                 logger.error(
                     "ffmpeg (pid=%d) did not exit within %.1fs of SIGKILL; abandoning wait (stream_id=%s)",
@@ -2416,6 +2488,8 @@ async def cleanup_orphaned_streams():
                     _FFMPEG_KILL_TIMEOUT,
                     sid,
                 )
+            except (ProcessLookupError, OSError):
+                pass
             _active_streams.pop(sid, None)
             _disconnect_events.pop(sid, None)
             _stream_last_frame_times.pop(sid, None)
